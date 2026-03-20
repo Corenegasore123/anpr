@@ -2,12 +2,15 @@ import cv2
 import numpy as np
 import pytesseract
 import re
+import argparse
+import time
 
 MIN_AREA = 600
 AR_MIN, AR_MAX = 2.0, 8.0
 W_OUT, H_OUT = 450, 140
 
 PLATE_RE = re.compile(r'[A-Z]{3}[0-9]{3}[A-Z]')
+ALNUM_RE = re.compile(r'[A-Z0-9]')
 
 
 def find_plate_candidates(frame):
@@ -104,21 +107,68 @@ def extract_valid_plate(text):
 
 
 def main():
-    cap = cv2.VideoCapture(0)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--image",
+        dest="image_path",
+        help="Run validation on a single image path instead of the webcam"
+    )
+    parser.add_argument(
+        "--roi",
+        action="store_true",
+        help="Drag to select a region of interest (ROI) to search for the plate"
+    )
+    args = parser.parse_args()
 
-    if not cap.isOpened():
-        raise RuntimeError("Camera not opened")
+    cap = None
+    single_frame = None
+    if args.image_path:
+        single_frame = cv2.imread(args.image_path)
+        if single_frame is None:
+            raise FileNotFoundError(f"Could not read image: {args.image_path}")
+    else:
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            raise RuntimeError("Camera not opened")
+
+    roi_rect = None
+    if args.roi and single_frame is not None:
+        # Select ROI once for single-image mode.
+        r = cv2.selectROI("Select ROI", single_frame, fromCenter=False, showCrosshair=True)
+        cv2.destroyWindow("Select ROI")
+        x, y, w, h = [int(v) for v in r]
+        if w > 0 and h > 0:
+            roi_rect = (x, y, w, h)
 
     while True:
-
-        ok, frame = cap.read()
+        if single_frame is not None:
+            frame = single_frame.copy()
+            ok = True
+        else:
+            ok, frame = cap.read()
 
         if not ok:
             break
 
+        if args.roi and roi_rect is None:
+            # Select ROI once for webcam mode (first valid frame).
+            r = cv2.selectROI("Select ROI", frame, fromCenter=False, showCrosshair=True)
+            cv2.destroyWindow("Select ROI")
+            x, y, w, h = [int(v) for v in r]
+            if w > 0 and h > 0:
+                roi_rect = (x, y, w, h)
+
         vis = frame.copy()
 
-        candidates = find_plate_candidates(frame)
+        offset_x, offset_y = 0, 0
+        proc_frame = frame
+        if roi_rect is not None:
+            rx, ry, rw, rh = roi_rect
+            offset_x, offset_y = rx, ry
+            proc_frame = frame[ry : ry + rh, rx : rx + rw]
+            cv2.rectangle(vis, (rx, ry), (rx + rw, ry + rh), (255, 0, 0), 2)
+
+        candidates = find_plate_candidates(proc_frame)
 
         msg = "Searching for plate..."
         color = (0, 200, 255)
@@ -126,54 +176,85 @@ def main():
         plate_img = None
         thresh = None
 
+        if not hasattr(main, "_last_ocr_time"):
+            main._last_ocr_time = 0.0
+            main._last_best = None
+
+        now = time.time()
+        run_ocr = (now - main._last_ocr_time) >= 0.35
+
         if candidates:
+            best = None
+            best_score = None
 
-            rect = max(candidates, key=lambda r: r[1][0] * r[1][1])
+            if run_ocr:
+                candidates_sorted = sorted(
+                    candidates,
+                    key=lambda r: r[1][0] * r[1][1],
+                    reverse=True
+                )[:6]
 
-            box = cv2.boxPoints(rect).astype(int)
+                for rect in candidates_sorted:
+                    candidate_plate = warp_plate(proc_frame, rect)
+                    candidate_text, candidate_thresh = read_plate_text(candidate_plate)
+                    candidate_valid = extract_valid_plate(candidate_text)
 
-            cv2.polylines(vis, [box], True, (0, 255, 0), 2)
+                    cleaned = candidate_text.upper().replace(" ", "").replace("-", "")
+                    alnum_count = len(ALNUM_RE.findall(cleaned))
+                    score = (1 if candidate_valid else 0, alnum_count)
 
-            plate_img = warp_plate(frame, rect)
+                    if best is None or score > best_score:
+                        best = (rect, candidate_plate, candidate_text, candidate_thresh, candidate_valid)
+                        best_score = score
 
-            raw_text, thresh = read_plate_text(plate_img)
-
-            valid_plate = extract_valid_plate(raw_text)
-
-            msg = "Validating OCR"
-            color = (0, 255, 0)
-
-            x = int(np.max(box[:, 0])) - 300
-            y = int(np.max(box[:, 1])) + 25
-
-            x = min(x, vis.shape[1] - 200)
-            y = min(y, vis.shape[0] - 10)
-
-            if valid_plate:
-
-                cv2.putText(
-                    vis,
-                    f"VALID: {valid_plate}",
-                    (x, y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 255, 0),
-                    2
-                )
-
+                main._last_best = best
+                main._last_ocr_time = now
             else:
+                best = main._last_best
 
-                if raw_text:
+            if best is not None:
+                rect, plate_img, raw_text, thresh, valid_plate = best
+            else:
+                rect = None
 
+            if rect is not None:
+                box = cv2.boxPoints(rect).astype(int)
+                if roi_rect is not None:
+                    box[:, 0] += offset_x
+                    box[:, 1] += offset_y
+
+                cv2.polylines(vis, [box], True, (0, 255, 0), 2)
+
+                msg = "Validating OCR"
+                color = (0, 255, 0)
+
+                x = int(np.max(box[:, 0])) - 300
+                y = int(np.max(box[:, 1])) + 25
+
+                x = min(x, vis.shape[1] - 200)
+                y = min(y, vis.shape[0] - 10)
+
+                if valid_plate:
                     cv2.putText(
                         vis,
-                        f"OCR: {raw_text}",
+                        f"VALID: {valid_plate}",
                         (x, y),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        (0, 165, 255),
+                        0.8,
+                        (0, 255, 0),
                         2
                     )
+                else:
+                    if raw_text:
+                        cv2.putText(
+                            vis,
+                            f"OCR: {raw_text}",
+                            (x, y),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7,
+                            (0, 165, 255),
+                            2
+                        )
 
         cv2.putText(
             vis,
@@ -203,10 +284,15 @@ def main():
         if thresh is not None:
             cv2.imshow("Thresholded Plate", thresh)
 
+        if single_frame is not None:
+            cv2.waitKey(0)
+            break
+
         if (cv2.waitKey(1) & 0xFF) == ord('q'):
             break
 
-    cap.release()
+    if cap is not None:
+        cap.release()
     cv2.destroyAllWindows()
 
 
